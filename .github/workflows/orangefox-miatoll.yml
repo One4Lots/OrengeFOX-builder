@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       device_tree_repo:
-        description: "Device tree repo URL — empty = use this repository's checkout"
+        description: "Device tree repo URL (default: One4Lots/device_xiaomi_miatoll)"
         type: string
         required: false
         default: "https://github.com/One4Lots/device_xiaomi_miatoll.git"
@@ -62,24 +62,29 @@ on:
         description: "Manifest trimming level (see .github/ORANGEFOX_CI.md §5)"
         type: choice
         required: true
-        default: "aggressive"
+        default: "reference-only"
         options:
           - none
           - reference-only
           - aggressive
+      reuse_source_cache:
+        description: "Reuse the persisted source tree from the last run (skips repo sync; falls back to a fresh sync if incomplete)"
+        type: boolean
+        required: true
+        default: false
       strip_repo_metadata:
         description: "Delete .repo after sync (reclaims ~4-8 GB; not needed by mka)"
         type: boolean
         required: true
         default: true
       fox_build_type:
-        description: "FOX_BUILD_TYPE"
+        description: "FOX_BUILD_TYPE — Beta for community/testing, Stable for a maintained release"
         type: choice
         required: true
         default: "Beta"
         options:
-          - Unofficial
           - Beta
+          - Unofficial
           - Stable
       fox_default_language:
         description: "TW_DEFAULT_LANGUAGE"
@@ -139,8 +144,12 @@ defaults:
 
 env:
   TZ: UTC
-  LC_ALL: C
-  LANG: C
+  # Android 16 (soong) aborts with:
+  #   LC_ALL was set to "C", but it must be a UTF-8 locale
+  # so this workflow NEVER exports LC_ALL/LANG=C. "export LC_ALL=C" is an
+  # AOSP 7/8-era host workaround (prebuilt flex crash) and breaks soong here.
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
   # Keep ccache small: it is a speed aid, not a storage sink.
   CCACHE_MAXSIZE: 2G
   CCACHE_COMPRESS: "1"
@@ -269,39 +278,60 @@ jobs:
           echo "Free after cleanup → /: ${ROOT_FREE} GB | /mnt: ${MNT_FREE} GB (separate=${MNT_SEPARATE})"
           RECLAIMED_GB=$((ROOT_FREE - ROOT_FREE_BEFORE))
 
-          # ---- Layout budget. A trimmed fox_16.0 checkout with out/ needs
-          #      roughly 35-45 GB; never let the swap file eat that headroom.
-          NEED_TREE_GB=35    # synced tree + out/ for a recoveryimage build
-          NEED_SLACK_GB=5    # artefacts, ccache, logs
+          # ---- Layout budget. Measured reality: a trimmed fox_16.0 checkout
+          #      plus out/ for a recoveryimage build is ~60-65 GB. Runner root
+          #      disks vary (72 GB or 145 GB depending on the VM you land on),
+          #      so NOTHING here is hardcoded to one size and nothing aborts on
+          #      a healthy machine: we measure, adapt swap, warn, and continue.
+          #      A preflight that fails on a good setup is worse than no
+          #      preflight - that is exactly how this job died before.
+          TREE_EST_GB=65     # estimate only, used for warnings and swap sizing
+          NEED_SLACK_GB=6    # artefacts, ccache, logs
 
-          if [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -ge "$((NEED_TREE_GB + SWAP_SIZE_GB + NEED_SLACK_GB))" ]; then
-            # Plenty of room on the secondary disk: build there, swap on /.
-            SRC_BASE="/mnt/orangefox"
-            SWAP_FILE="/swapfile"
-          elif [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -ge "$((NEED_TREE_GB + NEED_SLACK_GB))" ]; then
-            # Build on the secondary disk; swap also lives there but only if it
-            # still leaves the tree its headroom.
-            SRC_BASE="/mnt/orangefox"
-            if [ "${MNT_FREE}" -ge "$((NEED_TREE_GB + SWAP_SIZE_GB + NEED_SLACK_GB))" ]; then
-              SWAP_FILE="/mnt/fox_swapfile"
-            else
-              SWAP_FILE="/mnt/orangefox/swapfile"
-            fi
-          elif [ "${ROOT_FREE}" -ge "$((NEED_TREE_GB + SWAP_SIZE_GB + NEED_SLACK_GB))" ]; then
-            SRC_BASE="${RUNNER_TEMP}/orangefox"
-            SWAP_FILE="/swapfile"
-          else
-            echo "::warning::Tight runner: only ${ROOT_FREE} GB on / and ${MNT_FREE} GB on /mnt."
-            SRC_BASE="${RUNNER_TEMP}/orangefox"
-            # Shrink swap so the build tree still has its headroom, and say why.
-            MAX_SWAP=$((ROOT_FREE - NEED_TREE_GB - NEED_SLACK_GB))
-            [ "${MAX_SWAP}" -ge 4 ] || MAX_SWAP=4
-            if [ "${SWAP_SIZE_GB}" -gt "${MAX_SWAP}" ]; then
-              echo "::warning::Reducing swap ${SWAP_SIZE_GB} GB → ${MAX_SWAP} GB to keep ${NEED_TREE_GB} GB of build headroom."
-              SWAP_SIZE_GB="${MAX_SWAP}"
-            fi
-            SWAP_FILE="${SRC_BASE}/swapfile"
+          AVAIL_DISK_GB="${ROOT_FREE}"
+          if [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -gt "${AVAIL_DISK_GB}" ]; then
+            AVAIL_DISK_GB="${MNT_FREE}"
           fi
+          ROOT_TOTAL_GB="$(df -BG --output=size / 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)"
+          echo "Disk: / total ${ROOT_TOTAL_GB} GB, free ${ROOT_FREE} GB | /mnt free ${MNT_FREE} GB"
+          echo "Estimated need: ~${TREE_EST_GB} GB tree+out, ${NEED_SLACK_GB} GB slack"
+
+          SRC_BASE="${RUNNER_TEMP}/orangefox"
+          SWAP_FILE="/swapfile"
+          if [ "${MNT_SEPARATE}" = "1" ] && [ "${MNT_FREE}" -ge "$((TREE_EST_GB + NEED_SLACK_GB))" ]; then
+            SRC_BASE="/mnt/orangefox"
+            SWAP_FILE="/mnt/fox_swapfile"
+          fi
+
+          # Swap competes with the tree for the same bytes. Size it from what is
+          # actually left, keep a 4 GB floor (the OOM guard is the whole point),
+          # and say exactly why it was cut.
+          SPARE_FOR_SWAP=$((AVAIL_DISK_GB - TREE_EST_GB - NEED_SLACK_GB))
+          if [ "${SPARE_FOR_SWAP}" -lt "${SWAP_SIZE_GB}" ]; then
+            NEW_SWAP="${SPARE_FOR_SWAP}"
+            [ "${NEW_SWAP}" -ge 4 ] || NEW_SWAP=4
+            echo "::warning::Free space cannot host a ${TREE_EST_GB} GB tree AND ${SWAP_SIZE_GB} GB of swap."
+            echo "::warning::Reducing swap ${SWAP_SIZE_GB} GB -> ${NEW_SWAP} GB."
+            SWAP_SIZE_GB="${NEW_SWAP}"
+          fi
+
+          # Only refuse to continue when the disk is so small the sync cannot
+          # possibly finish. This threshold is deliberately conservative.
+          FLOOR_GB=25
+          if [ "${AVAIL_DISK_GB}" -lt "${FLOOR_GB}" ]; then
+            echo "::error::Only ${AVAIL_DISK_GB} GB free; a fox_16.0 checkout needs far more than ${FLOOR_GB} GB."
+            echo "         Cleanup should reclaim 35-45 GB on ubuntu-24.04. Check 'reclaimed_gb' below."
+            df -hT || true
+            sudo du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -n 15 || true
+            exit 1
+          fi
+          if [ "${AVAIL_DISK_GB}" -lt "$((TREE_EST_GB + NEED_SLACK_GB))" ]; then
+            echo "::warning::${AVAIL_DISK_GB} GB free is under the ~${TREE_EST_GB} GB this tree needs."
+            echo "::warning::Proceeding, but the sync or the build may run out of space."
+          else
+            echo "Headroom OK: ${AVAIL_DISK_GB} GB free for a ~${TREE_EST_GB} GB tree."
+          fi
+          df -hT || true
 
           sudo mkdir -p "${SRC_BASE}/src" "${SRC_BASE}/out" "${SRC_BASE}/tmp"
           sudo chown -R "$(id -u):$(id -g)" "${SRC_BASE}"
@@ -346,6 +376,7 @@ jobs:
             echo "CCACHE_DIR=${HOME}/.ccache"
             echo "USE_CCACHE=1"
             echo "CCACHE_EXEC=/usr/bin/ccache"
+            echo "REPO_BASE=${HOME}/.local/share/repo-launcher"
           } >> "${GITHUB_ENV}"
           {
             echo "src_dir=${SRC_BASE}/src"
@@ -362,6 +393,17 @@ jobs:
           free -h
           echo "cores: $(nproc --all)"
           echo "::endgroup::"
+
+      - name: ♻️ Restore / save the cached fox_16.0 source tree
+        id: srccache
+        uses: actions/cache@v6.1.0
+        with:
+          # Deliberately outside $RUNNER_TEMP: that path is wiped by the cleanup
+          # step, and caches must survive on the root disk.
+          path: ${{ github.workspace }}/.source-cache
+          key: src-fox16-${{ inputs.manifest_branch }}-${{ inputs.trim_manifest }}-${{ hashFiles('.github/workflows/orangefox-miatoll.yml') }}
+          restore-keys: |
+            src-fox16-${{ inputs.manifest_branch }}-${{ inputs.trim_manifest }}-
 
       - name: 📦 Install AOSP / OrangeFox build dependencies
         run: |
@@ -393,8 +435,38 @@ jobs:
           done
 
           # Google's official repo launcher.
-          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
-          sudo chmod 755 /usr/local/bin/repo
+          # ---- repo launcher.
+          #      Installing only a bare downloaded file makes every `repo` call
+          #      warn "... A new version of repo is available" / "repo is not
+          #      tracking a remote branch": main.py compares the installed
+          #      launcher against the launcher *inside its own checkout*
+          #      (.repo/repo/repo), and a standalone file never matches.
+          #      Cloning git-repo gives a real, updatable base: repo copies its
+          #      own launcher into .repo/repo/repo, so the check always passes.
+          REPO_BASE="${HOME}/.local/share/repo-launcher"
+          rm -rf "${REPO_BASE}"
+          if git clone --depth=1 --single-branch -q \
+               https://github.com/GerritCodeReview/git-repo.git "${REPO_BASE}"; then
+            sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo
+            echo "repo launcher base: ${REPO_BASE} @ $(git -C "${REPO_BASE}" rev-parse --short HEAD)"
+          else
+            echo "::warning::git-repo clone failed — falling back to the downloaded launcher."
+            sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+            sudo chmod 755 /usr/local/bin/repo
+          fi
+
+          # ---- Locale: soong requires UTF-8. C.UTF-8 ships with glibc on
+          #      Ubuntu, but confirm it and fall back to en_US.UTF-8.
+          sudo locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
+          if ! locale -a 2>/dev/null | grep -qiE '^(c|C)\.utf-?8$'; then
+            if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+              echo "LANG=en_US.UTF-8" >> "${GITHUB_ENV}"
+              echo "LC_ALL=en_US.UTF-8" >> "${GITHUB_ENV}"
+            else
+              echo "::warning::No UTF-8 locale available — soong may refuse to start."
+            fi
+          fi
+          echo "locale: LANG=${LANG:-unset} LC_ALL=${LC_ALL:-unset}"
 
           git config --global user.name  "OrangeFox CI"
           git config --global user.email "orangefox-ci@users.noreply.github.com"
@@ -487,101 +559,157 @@ jobs:
         env:
           MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
           DEVICE_INPUT: ${{ inputs.device_codename }}
+          REUSE: ${{ inputs.reuse_source_cache }}
         run: |
           set -euo pipefail
           mkdir -p "${SRC_DIR}"
           cd "${SRC_DIR}"
 
-          # --- Official repo endpoint for fox_16.0. `repo init --depth=1` sets a
-          #     shallow default clone-depth for every project in the manifest,
-          #     which is what keeps .repo small.
-          repo init --depth=1 --no-clone-bundle \
-            -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
+          CACHE_DIR="${GITHUB_WORKSPACE}/.source-cache"
+          REUSED=false
 
-          # --- Local manifest: the supported way to CLOSE projects out of an
-          #     upstream manifest without editing files that `repo sync` owns.
-          #     repo loads .repo/local_manifests/*.xml last, so these
-          #     <remove-project> entries win over default.xml / twrp-default.xml
-          #     / fox.xml / remove-minimal.xml.
-          TRIM_FILE="${SRC_DIR}/.repo/local_manifests/00-ci-trim.xml"
-          mkdir -p "$(dirname "${TRIM_FILE}")"
-
-          # Reference trees shipped for OrangeFox's own mondrian bring-up.
-          TRIM_REFERENCE=(
-            device/xiaomi/mondrian
-            device/xiaomi/sm84xx-common
-          )
-          # Web / NAS / remote-storage extras (only in the `aggressive` profile).
-          TRIM_EXTRAS=(
-            external/ttyd
-            external/libwebsockets
-            external/libuv
-            external/json-c
-            external/rclone
-            prebuilts/fox-go
-            prebuilts/fox-ndk
-            external/fox-cargo
-          )
-
-          TRIM_PATHS=()
-          case "${TRIM_MANIFEST}" in
-            none)
-              echo "::notice::trim_manifest=none — syncing the official manifest unmodified."
-              ;;
-            reference-only)
-              TRIM_PATHS=("${TRIM_REFERENCE[@]}")
-              ;;
-            aggressive)
-              # prebuilts/fox-rust is deliberately KEPT: external/foxcli (the Rust
-              # `fox` CLI required by bootable/recovery) builds against it.
-              TRIM_PATHS=("${TRIM_REFERENCE[@]}" "${TRIM_EXTRAS[@]}")
-              echo "::warning::trim_manifest=aggressive — extras removed. If soong reports a missing module, re-run with reference-only."
-              ;;
-            *)
-              echo "::error::Unknown trim_manifest '${TRIM_MANIFEST}'"; exit 1
-              ;;
-          esac
-
-          {
-            echo '<?xml version="1.0" encoding="UTF-8"?>'
-            echo '<!-- Generated by orangefox-miatoll.yml — do not edit by hand. -->'
-            echo "<!-- profile: ${TRIM_MANIFEST} | device: ${DEVICE_INPUT} -->"
-            echo '<manifest>'
-            for p in "${TRIM_PATHS[@]}"; do
-              echo "  <remove-project path=\"${p}\" />"
-            done
-            echo '</manifest>'
-          } > "${TRIM_FILE}"
-          echo "::group::local manifest (${TRIM_MANIFEST})"
-          cat "${TRIM_FILE}"
-          echo "::endgroup::"
-
-          # --- repo sync with retries. `--fail-fast` is intentional: a broken
-          #     project must fail the job, not silently produce a partial tree.
-          JOBS="$(nproc --all)"; [ "${JOBS}" -ge 4 ] || JOBS=4
-          SYNCED=0
-          for attempt in 1 2 3; do
-            EXTRA=()
-            # Attempt 2 re-syncs forcefully (clears a half-finished checkout);
-            # attempt 3 drops -c, which is the most tolerant form.
-            [ "${attempt}" -eq 2 ] && EXTRA+=(--force-sync)
-            echo "::group::repo sync — attempt ${attempt} (jobs=${JOBS})"
-            if [ "${attempt}" -eq 3 ]; then
-              repo sync -j"${JOBS}" --no-clone-bundle --no-tags "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
-            else
-              repo sync -c -j"${JOBS}" --no-clone-bundle --no-tags --fail-fast "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
-            fi
+          # ---- Optional reuse of the persisted source tree. This is the
+          #      "cache the tree" answer to cold-start storage pressure: a cold
+          #      run pays ~12-15 min for repo sync, a warm run pays ~1-2 min of
+          #      tar extraction and skips the network entirely.
+          if [ "${REUSE}" = "true" ] && [ -d "${CACHE_DIR}/build" ]; then
+            echo "::group::Restoring the source tree from cache"
+            tar -C "${CACHE_DIR}" -cf - . 2>/dev/null | tar -C "${SRC_DIR}" -xf - 2>/dev/null || true
             echo "::endgroup::"
-            if [ "${SYNCED}" -eq 1 ]; then break; fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "sync_ok=false" >> "${GITHUB_OUTPUT}"
-              echo "::error::repo sync failed 3x — a real manifest/network error. Not ignored by design."
-              exit 1
+            # A usable tree needs the build system, both recovery trees and the
+            # manifest state; anything less and we do a normal sync.
+            if [ -f build/envsetup.sh ] && [ -d bootable/recovery ] \
+               && [ -d vendor/recovery ] && [ -d .repo/manifests ]; then
+              REUSED=true
+              echo "reused cached tree: $(du -sh . | cut -f1)"
+            else
+              echo "::warning::cached tree is incomplete — discarding it and syncing fresh"
+              find "${SRC_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
             fi
-            echo "::warning::repo sync attempt ${attempt} failed — retrying in 20 s"
-            sleep 20
-          done
+          fi
+
+          echo "reused=${REUSED}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${REUSED}" = "true" ]; then
+            echo "::notice::reuse_source_cache=true — repo init/sync skipped."
+            # Local manifests must still describe this run's trim profile.
+            TRIM_FILE="${SRC_DIR}/.repo/local_manifests/00-ci-trim.xml"
+          else
+            # ---- repo launcher: keep the on-PATH copy identical to the cloned
+            #      base, otherwise repo prints "A new version of repo is
+            #      available" / "not tracking a remote branch" on every call.
+            if [ -x "${REPO_BASE:-/nonexistent}/repo" ]; then
+              sudo install -m 0755 "${REPO_BASE}/repo" /usr/local/bin/repo || true
+            fi
+
+            # `repo init --depth=1` makes every project a shallow clone, which
+            # is what keeps .repo small.
+            # --repo-rev main pins .repo/repo to the same branch the launcher was
+            # installed from, so launcher VERSION == .repo/repo wrapper VERSION
+            # and repo has nothing to warn about. Falls back if the branch name
+            # ever changes upstream.
+            repo init --depth=1 --no-clone-bundle --repo-rev main \
+              -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}" \
+              || repo init --depth=1 --no-clone-bundle \
+                   -u https://gitlab.com/OrangeFox/Manifest.git -b "${MANIFEST_BRANCH}"
+
+            # ---- Local manifest: the supported way to CLOSE projects out of an
+            #      upstream manifest without editing files repo owns. repo loads
+            #      .repo/local_manifests/*.xml last, so these <remove-project>
+            #      entries win over default.xml / twrp-default.xml / fox.xml /
+            #      remove-minimal.xml.
+            TRIM_FILE="${SRC_DIR}/.repo/local_manifests/00-ci-trim.xml"
+
+            # Reference trees shipped for OrangeFox's own mondrian bring-up.
+            TRIM_REFERENCE=(
+              device/xiaomi/mondrian
+              device/xiaomi/sm84xx-common
+            )
+            # Web / NAS / remote-storage extras (only in `aggressive`).
+            TRIM_EXTRAS=(
+              external/ttyd
+              external/libwebsockets
+              external/libuv
+              external/json-c
+              external/rclone
+              prebuilts/fox-go
+              prebuilts/fox-ndk
+              external/fox-cargo
+            )
+
+            TRIM_PATHS=()
+            case "${TRIM_MANIFEST}" in
+              none)
+                echo "::notice::trim_manifest=none — syncing the official manifest unmodified."
+                ;;
+              reference-only)
+                TRIM_PATHS=("${TRIM_REFERENCE[@]}")
+                ;;
+              aggressive)
+                # prebuilts/fox-rust is deliberately KEPT: external/foxcli (the
+                # Rust `fox` CLI required by bootable/recovery) builds against it.
+                TRIM_PATHS=("${TRIM_REFERENCE[@]}" "${TRIM_EXTRAS[@]}")
+                echo "::notice::trim_manifest=aggressive — web/NAS/Rust extras removed (foxcli's fox-rust kept)."
+                ;;
+              *)
+                echo "::error::Unknown trim_manifest '${TRIM_MANIFEST}'"; exit 1
+                ;;
+            esac
+
+            mkdir -p "$(dirname "${TRIM_FILE}")"
+            {
+              echo '<?xml version="1.0" encoding="UTF-8"?>'
+              echo '<!-- Generated by orangefox-miatoll.yml — do not edit by hand. -->'
+              echo "<!-- profile: ${TRIM_MANIFEST} | device: ${DEVICE_INPUT} -->"
+              echo '<manifest>'
+              for p in "${TRIM_PATHS[@]}"; do
+                echo "  <remove-project path=\"${p}\" />"
+              done
+              echo '</manifest>'
+            } > "${TRIM_FILE}"
+            echo "::group::local manifest (${TRIM_MANIFEST})"
+            cat "${TRIM_FILE}"
+            echo "::endgroup::"
+
+            # ---- repo sync. --fail-fast is intentional: a broken project must
+            #      fail the job, not silently yield a partial tree.
+            JOBS="$(nproc --all)"; [ "${JOBS}" -ge 4 ] || JOBS=4
+            SYNCED=0
+            for attempt in 1 2 3; do
+              EXTRA=()
+              # Attempt 2 force-syncs (clears a half-finished checkout);
+              # attempt 3 drops -c, the most tolerant form.
+              [ "${attempt}" -eq 2 ] && EXTRA+=(--force-sync)
+              echo "::group::repo sync — attempt ${attempt} (jobs=${JOBS})"
+              if [ "${attempt}" -eq 3 ]; then
+                repo sync -j"${JOBS}" --no-clone-bundle --no-tags "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
+              else
+                repo sync -c -j"${JOBS}" --no-clone-bundle --no-tags --fail-fast "${EXTRA[@]+"${EXTRA[@]}"}" && SYNCED=1
+              fi
+              echo "::endgroup::"
+              if [ "${SYNCED}" -eq 1 ]; then break; fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "::error::repo sync failed 3x — a real manifest/network error. Not ignored by design."
+                exit 1
+              fi
+              echo "::warning::repo sync attempt ${attempt} failed — retrying in 20 s"
+              sleep 20
+            done
+          fi   # end reused guard
+
           echo "sync_ok=true" >> "${GITHUB_OUTPUT}"
+
+          # ---- Refresh the persisted copy so the next warm run is instant.
+          #      (The actions/cache save happens after this step.)
+          if [ "${REUSE}" = "true" ] && [ "${REUSED}" != "true" ]; then
+            echo "::group::Refreshing the source cache"
+            rm -rf "${CACHE_DIR}"; mkdir -p "${CACHE_DIR}"
+            tar -C "${SRC_DIR}" -cf - . 2>/dev/null | tar -C "${CACHE_DIR}" -xf - 2>/dev/null || true
+            echo "cache size: $(du -sh "${CACHE_DIR}" | cut -f1)"
+            echo "::endgroup::"
+          elif [ "${REUSE}" = "true" ]; then
+            echo "warm cache reused — no refresh needed"
+          fi
 
       - name: 🔍 Verify the tree is complete and actually minimal
         id: verify
@@ -682,6 +810,16 @@ jobs:
         run: |
           set -euo pipefail
           cd "${SRC_DIR}"
+
+          # The source cache already holds a complete tree, so once it has been
+          # saved .repo is dead weight. Keep it only for the warm-reuse path.
+          if [ -d "${GITHUB_WORKSPACE}/.source-cache/build" ]; then
+            echo "source cache is warm — .repo is safe to remove"
+          elif [ "${{ inputs.reuse_source_cache }}" = "true" ]; then
+            echo "::notice::keeping .repo so the next warm run can reuse the tree"
+            df -h "${SRC_DIR}"; exit 0
+          fi
+
           BEFORE="$(du -sm .repo 2>/dev/null | awk '{print $1}' || echo 0)"
           rm -rf .repo
           AFTER_FREE="$(df -BG --output=avail "${SRC_DIR}" | tail -n1 | tr -dc '0-9')"
@@ -736,10 +874,32 @@ jobs:
 
           cd "${DEST}"
 
-          # ---- Sanity-check the tree this workflow targets.
-          for f in BoardConfig.mk AndroidProducts.mk device.mk vendorsetup.sh twrp_miatoll.mk; do
+          # ---- Sanity-check the tree this workflow targets. The product
+          #      makefile is resolved by precedence rather than hardcoded, so a
+          #      renamed tree (fox_<device>.mk) still passes.
+          for f in BoardConfig.mk AndroidProducts.mk device.mk vendorsetup.sh; do
             [ -f "${f}" ] || { echo "::error::Device tree is missing ${f}"; exit 1; }
           done
+          PRODUCT_MK=""
+          for cand in "twrp_${DEVICE_INPUT}.mk" "fox_${DEVICE_INPUT}.mk"; do
+            if [ -f "${cand}" ]; then PRODUCT_MK="${cand}"; break; fi
+          done
+          if [ -z "${PRODUCT_MK}" ]; then
+            PRODUCT_MK="$(ls -1 ./*_"${DEVICE_INPUT}".mk 2>/dev/null | head -n1 || true)"
+          fi
+          if [ -z "${PRODUCT_MK}" ]; then
+            echo "::error::No product makefile (*_${DEVICE_INPUT}.mk) in the device tree."
+            ls -1 ./*.mk || true
+            exit 1
+          fi
+          echo "product makefile: ${PRODUCT_MK}"
+          echo "PRODUCT_MK=${PRODUCT_MK}" >> "${GITHUB_ENV}"
+
+          # The product must be registered for lunch, or lunch cannot see it.
+          if ! grep -q "${DEVICE_INPUT}" AndroidProducts.mk; then
+            echo "::error::AndroidProducts.mk does not register ${DEVICE_INPUT} — lunch would never find it."
+            exit 1
+          fi
 
           # ---- Kernel payload. vendorsetup.sh forces FOX_VARIANT=FBEv2 for this
           #      tree, and BoardConfig.mk then requires the split triplet
@@ -770,7 +930,7 @@ jobs:
             done
           fi
 
-      - name: 🔗 source envsetup → lunch twrp_<device>-<variant>-eng
+      - name: 🔗 source envsetup → lunch twrp_<device>-<release>-eng
         id: lunch
         env:
           DEVICE_INPUT: ${{ inputs.device_codename }}
@@ -779,35 +939,122 @@ jobs:
           set -euo pipefail
           cd "${SRC_DIR}"
 
+          # NOTE: never export LC_ALL=C here — soong aborts on a non-UTF-8 locale
+          # and that failure is what makes `lunch` reject every combo.
           export FOX_BUILD_DEVICE="${DEVICE_INPUT}"
           export FOX_BUILD_TYPE="${{ inputs.fox_build_type }}"
           export FOX_VARIANT="FBEv2"
-          export LC_ALL="C"
+          export LC_ALL="${LC_ALL:-C.UTF-8}"
+          export LANG="${LANG:-C.UTF-8}"
+          echo "locale: LANG=${LANG} LC_ALL=${LC_ALL}"
 
-          set +u
+          # ---- The product must be registered before envsetup is sourced.
+          #      envsetup walks device/*/* at source time, so show what it sees.
+          echo "::group::device tree presence"
+          ls -la "device/xiaomi/${DEVICE_INPUT}/" | head -n 20 || true
+          echo "--- AndroidProducts.mk ---"
+          cat "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" 2>/dev/null | grep -vE '^#|^$' || echo "MISSING AndroidProducts.mk"
+          echo "::endgroup::"
+
+          # ---- Sourcing envsetup must run WITHOUT -e/-u. It is an interactive
+          #      helper script: it probes shell features, sources completion
+          #      files, and its very last line sources a vendor envsetup that may
+          #      not exist in this manifest. Any of those returning non-zero
+          #      under `set -e` kills the job before lunch is even defined.
+          set +e +u
+          # shellcheck disable=SC1091
           source build/envsetup.sh
-          # Explicit source guarantees the FBEv2 exports land even if envsetup
-          # did not auto-source this tree (the script is idempotent).
+          ENVSETUP_RC=$?
+          set -e
+          if [ "${ENVSETUP_RC}" -ne 0 ]; then
+            echo "::warning::build/envsetup.sh returned ${ENVSETUP_RC} (usually a missing vendor envsetup) - continuing."
+          fi
+          # Explicit source guarantees the FBEv2 exports even if envsetup did not
+          # auto-source this tree (the script is idempotent).
+          set +e +u
+          # shellcheck disable=SC1091
           source "device/xiaomi/${DEVICE_INPUT}/vendorsetup.sh" "${DEVICE_INPUT}" >/dev/null 2>&1 || true
+          set -e
+
+          # ---- Soong sanity check. CRITICAL: do NOT run soong with an empty
+          #      TARGET_PRODUCT. release_config.mk does
+          #      $(error No release config set for target; ...) and product_config
+          #      does $(error Cannot locate config makefile for product "") when
+          #      TARGET_PRODUCT is blank, so a "probe soong before lunch" step can
+          #      never succeed - it fails on a healthy tree. Android proves itself
+          #      by lunching (or failing loudly) instead. `envsetup` only fails
+          #      here if it could not even build soong_ui, which `set -e` catches.
+          echo "lunch binary: $(command -v lunch || echo MISSING)"
+          [ -n "$(command -v lunch)" ] || {
+            echo "::error::envsetup did not define lunch - build/soong is incomplete."
+            exit 1
+          }
+
+          # ---- Resolve the combo. Android 16 accepts the 3-token legacy form
+          #      <product>-<release>-<variant>; a 2-token form is rejected, and
+          #      `lunch` must not be silenced because its output is the diagnosis.
+          #
+          #      The tree's AndroidProducts.mk is the source of truth for the
+          #      product name; twrp_<dev>/fox_<dev> and the chosen release are
+          #      tried in that order so a renamed product or a release bump does
+          #      not hard-fail the job.
+          CHOICES="$(grep -h 'lunch_choices\|COMMON_LUNCH_CHOICES' -A12 \
+              "device/xiaomi/${DEVICE_INPUT}/AndroidProducts.mk" 2>/dev/null \
+            | tr ' \\\t' '\n\n ' | grep -E '^[a-z0-9_]+-[a-z0-9_]+-(eng|userdebug|user)$' | sort -u || true)"
+          if [ -n "${CHOICES}" ]; then
+            echo "::group::COMMON_LUNCH_CHOICES declared by the device tree"
+            echo "${CHOICES}"
+            echo "::endgroup::"
+          fi
+
+          # Build the candidate list: declared combos first (they are guaranteed
+          # to match PRODUCT_MAKEFILES), then the conventional names, so a tree
+          # that omits COMMON_LUNCH_CHOICES still builds.
+          CANDIDATES=""
+          for c in ${CHOICES}; do CANDIDATES="${CANDIDATES} ${c}"; done
+          for p in "twrp_${DEVICE_INPUT}" "fox_${DEVICE_INPUT}"; do
+            for r in "${LUNCH_VARIANT}" bp2a trunk_staging; do
+              for v in eng userdebug user; do
+                CANDIDATES="${CANDIDATES} ${p}-${r}-${v}"
+              done
+            done
+          done
+          CANDIDATES="$(printf '%s\n' ${CANDIDATES} | awk '!seen[$0]++')"
 
           LUNCHED=""
-          for combo in \
-            "twrp_${DEVICE_INPUT}-${LUNCH_VARIANT}-eng" \
-            "twrp_${DEVICE_INPUT}-eng" \
-            "fox_${DEVICE_INPUT}-${LUNCH_VARIANT}-eng" \
-            "fox_${DEVICE_INPUT}-eng"; do
+          for combo in ${CANDIDATES}; do
             PRODUCT="${combo%%-*}"
-            if lunch "${combo}" >/dev/null 2>&1; then
-              if [ "${TARGET_PRODUCT:-}" = "${PRODUCT}" ] && [ "${TARGET_DEVICE:-}" = "${DEVICE_INPUT}" ]; then
-                LUNCHED="${combo}"; break
+            echo "::group::lunch ${combo}"
+            # Unsilenced on purpose: the reason for a failure is printed here.
+            if lunch "${combo}"; then
+              if [ "${TARGET_PRODUCT:-}" = "${PRODUCT}" ] \
+                 && [ "${TARGET_DEVICE:-}" = "${DEVICE_INPUT}" ]; then
+                LUNCHED="${combo}"
+                echo "::endgroup::"
+                break
               fi
+              echo "lunch accepted ${combo} but selected TARGET_PRODUCT=${TARGET_PRODUCT:-unset} TARGET_DEVICE=${TARGET_DEVICE:-unset}"
+            else
+              echo "lunch ${combo} failed"
             fi
+            echo "::endgroup::"
           done
-          set -u
 
           if [ -z "${LUNCHED}" ]; then
-            echo "::error::No miatoll lunch combo resolved. Available:"
-            lunch 2>&1 | grep -i "${DEVICE_INPUT}" || true
+            echo "::group::Diagnostics - what the build system actually sees"
+            echo "device dir : $(ls -d "device/xiaomi/${DEVICE_INPUT}" 2>/dev/null || echo MISSING)"
+            echo "product mk : $(ls -1 "device/xiaomi/${DEVICE_INPUT}"/*_"${DEVICE_INPUT}".mk 2>/dev/null || echo MISSING)"
+            echo "declared   : ${CHOICES:-<none>}"
+            echo "tried      : $(echo ${CANDIDATES} | wc -w) combos"
+            echo "soong error (one real product, so the message is honest):"
+            # A real TARGET_PRODUCT is required for this to report anything but
+            # "cannot locate config makefile", so fall back to the device name.
+            TARGET_PRODUCT="${DEVICE_INPUT}" TARGET_RELEASE="${LUNCH_VARIANT}" \
+              TARGET_BUILD_VARIANT=eng \
+              build/soong/soong_ui.bash --dumpvar-mode COMMON_LUNCH_CHOICES 2>&1 \
+              | tail -n 25 || true
+            echo "::endgroup::"
+            echo "::error::No ${DEVICE_INPUT} lunch combo resolved. Usual causes: (1) the tree is not in device/xiaomi/${DEVICE_INPUT}, (2) AndroidProducts.mk does not list a product for it, (3) TARGET_RELEASE '${LUNCH_VARIANT}' is not allowed for this product (see the 'Please use one of:' line above), (4) build/soong or prebuilts/go is missing."
             exit 1
           fi
 
@@ -841,8 +1088,9 @@ jobs:
           export FOX_BUILD_DEVICE="${DEVICE_INPUT}"
           export FOX_BUILD_TYPE="${{ inputs.fox_build_type }}"
           export FOX_VARIANT="FBEv2"
-          export LC_ALL="C"
-          export LANG="C"
+          # UTF-8 is mandatory for soong; C/TW_DEFAULT_LANGUAGE are separate.
+          export LC_ALL="${LC_ALL:-C.UTF-8}"
+          export LANG="${LANG:-C.UTF-8}"
           export TW_DEFAULT_LANGUAGE="${LANG_DEFAULT:-en}"
           export OF_MAINTAINER="${MAINTAINER_VAR:-${GITHUB_REPOSITORY_OWNER}}"
           export ALLOW_MISSING_DEPENDENCIES="${ALLOW_MISSING}"
@@ -863,12 +1111,29 @@ jobs:
           if ! [[ "${JOBS}" =~ ^[0-9]+$ ]] || [ "${JOBS}" -lt 1 ]; then JOBS="${NPROC}"; fi
           echo "mka -j${JOBS} on ${NPROC} cores · OUT_DIR=${OUT_DIR} · TMPDIR=${TMPDIR}"
 
-          set +u
+          # Same rule as the lunch step: envsetup is not -e/-u safe.
+          set +e +u
           source build/envsetup.sh >/dev/null 2>&1 || true
           source "device/xiaomi/${DEVICE_INPUT}/vendorsetup.sh" "${DEVICE_INPUT}" >/dev/null 2>&1 || true
           lunch "${LUNCH_COMBO}"
-          set -u
+          LUNCH_RC=$?
+          set -e
+          if [ "${LUNCH_RC}" -ne 0 ]; then
+            echo "::error::lunch ${LUNCH_COMBO} failed inside the build step."
+            exit 1
+          fi
           [ "${TARGET_DEVICE:-}" = "${DEVICE_INPUT}" ] || { echo "::error::lunch did not select ${DEVICE_INPUT}"; exit 1; }
+
+          # ---- Defensive: this tree's vendorsetup.sh pins a maintainer-local
+          #      Magisk zip (~/Magisk/Magisk-v30.7.zip). Such a path never exists
+          #      on a runner; if the vendor tree tries to bundle it, the build
+          #      fails. Unset it so the prebuilt-Magisk addon is simply skipped
+          #      (users install Magisk from inside recovery instead).
+          if [ -n "${FOX_USE_SPECIFIC_MAGISK_ZIP:-}" ] && [ ! -f "${FOX_USE_SPECIFIC_MAGISK_ZIP}" ]; then
+            echo "::notice::FOX_USE_SPECIFIC_MAGISK_ZIP -> ${FOX_USE_SPECIFIC_MAGISK_ZIP} does not exist; unsetting it."
+            unset FOX_USE_SPECIFIC_MAGISK_ZIP
+            echo "FOX_USE_SPECIFIC_MAGISK_ZIP=" >> "${GITHUB_ENV}"
+          fi
           echo "building TARGET_PRODUCT=${TARGET_PRODUCT} FOX_VARIANT=${FOX_VARIANT:-}"
 
           # ---- Compile. `adbd` is built explicitly: the OrangeFox ramdisk needs
@@ -1071,7 +1336,13 @@ jobs:
             echo "  \`${{ steps.meta.outputs.short_sha }}\`."
             echo "- FBEv2 prebuilts (\`Image.gz\` + \`dtbo\` + \`dtb\`) are shipped in the device tree and"
             echo "  verified during the build, so the recovery boots with a known-good kernel."
-            echo "- Unofficial community build: no warranty. Keep a full backup before flashing."
+            if [ "${{ steps.meta.outputs.build_type }}" = "Stable" ]; then
+              echo "- **Stable** build — tested by the maintainer for daily use."
+            else
+              echo "- **${{ steps.meta.outputs.build_type }}** community build — feature-complete but not"
+              echo "  release-tested. Keep a full backup, and report issues with the run link above."
+            fi
+            echo "- No warranty. Flashing is at your own risk."
             echo
             echo "---"
             echo
@@ -1106,8 +1377,10 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: false
           draft: false
-          prerelease: false
-          make_latest: "true"
+          # Beta/Unofficial builds are community test builds: mark them as a
+          # pre-release so nobody mistakes them for a Stable release.
+          prerelease: ${{ inputs.fox_build_type != 'Stable' }}
+          make_latest: ${{ inputs.fox_build_type == 'Stable' && 'true' || 'false' }}
           files: |
             artifacts/*.zip
             artifacts/*.img
@@ -1144,6 +1417,11 @@ jobs:
           M+="<b>🏷️ Codename</b>  <code>${DEVICE_INPUT}</code>%0A"
           M+="<b>⚙️ Platform</b>  SM7125 Snapdragon 720G (atoll)%0A%0A"
           M+="<b>🧩 Base</b>  OrangeFox <b>${FOX_RELEASE}</b> · <code>${{ steps.meta.outputs.manifest_branch }}</code> (Android 16)%0A"
+          if [ "${{ inputs.fox_build_type }}" = "Stable" ]; then
+            M+="<b>🏅 Channel</b>  <b>Stable</b>%0A"
+          else
+            M+="<b>🧪 Channel</b>  <b>${{ inputs.fox_build_type }}</b> — community test build%0A"
+          fi
           M+="<b>🎛️ Target</b>  <code>${{ inputs.build_target }}</code> · <code>${{ steps.meta.outputs.build_type }}</code>%0A"
           M+="<b>🌳 Tree</b>  <code>${{ steps.meta.outputs.tree_branch }}</code> @ <code>${{ steps.meta.outputs.short_sha }}</code>%0A"
           M+="<b>🗜️ Trim</b>  <code>${{ steps.meta.outputs.trim }}</code>%0A"
